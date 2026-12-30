@@ -1,18 +1,23 @@
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstdint>
-#include <deque>
 #include <functional>
+#include <iterator>
+#include <limits>
 #include <memory>
 #include <stdexcept>
 #include <string>
 #include <vector>
 
 #include "rclcpp/rclcpp.hpp"
+#include "sensor_msgs/msg/joint_state.hpp"
 #include "std_msgs/msg/string.hpp"
 
 #include "command_validation.hpp"
 #include "common.h"
+#include "drawing_sequence.hpp"
+#include "motion_status.hpp"
 #include "my_delta_robot/msg/circle_xyz.hpp"
 #include "my_delta_robot/msg/linear_speed_xyz.hpp"
 #include "my_delta_robot/msg/posicionxyz.hpp"
@@ -35,22 +40,10 @@ constexpr double kWorkspaceMinZMm = -480.0;
 constexpr double kWorkspaceMaxZMm = -375.0;
 constexpr double kDefaultCircleRadiusMm = 25.0;
 
-enum class MotionKind {
-  kNone,
-  kLine,
-  kCircle,
-};
-
-bool isFailureStatus(const std::string &status) {
-  return status.rfind("FAILED:", 0) == 0;
-}
-
-bool isSuccessStatus(const std::string &status) {
-  return status.rfind("DONE", 0) == 0;
-}
-
 } // namespace
 
+// Turns shape requests into line and circle commands for main_node, sending
+// each one after the previous command is reported complete.
 class DrawNode : public rclcpp::Node {
 public:
   DrawNode()
@@ -89,6 +82,12 @@ public:
         "status_delta", 10,
         std::bind(&DrawNode::onTrajectoryStatus, this, std::placeholders::_1));
 
+    // Only the latest TCP matters, and main_node publishes at up to 1 kHz.
+    joint_state_subscription_ =
+        create_subscription<sensor_msgs::msg::JointState>(
+            "joint_states", 1,
+            std::bind(&DrawNode::onJointState, this, std::placeholders::_1));
+
     segment_publisher_ = create_publisher<my_delta_robot::msg::LinearSpeedXYZ>(
         "input_ls_final", 10);
     circle_publisher_ =
@@ -98,109 +97,107 @@ public:
   }
 
 private:
-  bool commandCanStart(const char *command_name) const {
-    if (motion_in_flight_ == MotionKind::kNone && waypoint_queue_.empty()) {
-      return true;
-    }
-    RCLCPP_WARN(get_logger(),
-                "%s rejected because a drawing command is already active",
-                command_name);
-    return false;
-  }
-
-  void replaceQueue(const std::vector<Point> &path) {
-    waypoint_queue_.clear();
-    waypoint_queue_.insert(waypoint_queue_.end(), path.begin(), path.end());
-  }
-
-  void enqueuePoint(const Point &point) {
-    waypoint_queue_.push_back(point);
-    RCLCPP_DEBUG(get_logger(), "Waypoint queued: (%.2f, %.2f, %.2f)", point.x,
-                 point.y, point.z);
-  }
-
-  void publishNextSegment() {
-    if (!rclcpp::ok() || motion_in_flight_ != MotionKind::kNone) {
+  // Tracks the live TCP between drawings, so a path starts from and returns to
+  // the real position after any move, jog, or aborted drawing.
+  void onJointState(const sensor_msgs::msg::JointState::SharedPtr msg) {
+    if (sequence_.active()) {
       return;
     }
-
-    while (!waypoint_queue_.empty() &&
-           delta_drawing::pointsNear(current_point_, waypoint_queue_.front())) {
-      RCLCPP_DEBUG(get_logger(), "Skipping duplicate waypoint");
-      waypoint_queue_.pop_front();
+    const auto position_mm = [&msg](const char *name) {
+      const auto found = std::find(msg->name.begin(), msg->name.end(), name);
+      const auto index =
+          static_cast<std::size_t>(std::distance(msg->name.begin(), found));
+      return index < msg->position.size()
+                 ? msg->position[index] * mtmm
+                 : std::numeric_limits<double>::quiet_NaN();
+    };
+    const Point tcp_mm(position_mm("act_x"), position_mm("act_y"),
+                       position_mm("act_z"));
+    if (delta_robot_validation::isFinitePoint(tcp_mm)) {
+      sequence_.setCurrentPoint(tcp_mm);
     }
-    if (waypoint_queue_.empty()) {
-      finishDrawing(true, "completed");
-      return;
-    }
+  }
 
-    const Point &target = waypoint_queue_.front();
+  void sendNextStep() {
+    const auto *step = sequence_.next();
+    if (step == nullptr) {
+      finishDrawing(true);
+    } else if (step->kind == delta_drawing::DrawStep::Kind::kLine) {
+      sendLine(step->point_mm);
+    } else {
+      sendCircle(step->point_mm, step->radius_mm);
+    }
+  }
+
+  void sendLine(const Point &target) {
+    const Point &start = sequence_.currentPoint();
     my_delta_robot::msg::LinearSpeedXYZ command;
-    command.xo = current_point_.x;
-    command.yo = current_point_.y;
-    command.zo = current_point_.z;
+    command.xo = start.x;
+    command.yo = start.y;
+    command.zo = start.z;
     command.xf = target.x;
     command.yf = target.y;
     command.zf = target.z;
     command.gripper = 0;
+    // Built from the float32 fields, exactly as main_node reports them.
+    command_in_flight_ =
+        delta_status::lineTarget({command.xf, command.yf, command.zf});
     segment_publisher_->publish(command);
-    motion_in_flight_ = MotionKind::kLine;
 
     RCLCPP_INFO(get_logger(),
-                "Move from (%.2f, %.2f, %.2f) to (%.2f, %.2f, %.2f)",
-                current_point_.x, current_point_.y, current_point_.z, target.x,
-                target.y, target.z);
+                "Move from (%.2f, %.2f, %.2f) to (%.2f, %.2f, %.2f)", start.x,
+                start.y, start.z, target.x, target.y, target.z);
+  }
+
+  void sendCircle(const Point &center, double radius) {
+    my_delta_robot::msg::CircleXYZ command;
+    command.center_x = center.x;
+    command.center_y = center.y;
+    command.center_z = center.z;
+    command.radius = radius;
+    command.clockwise = false;
+    command_in_flight_ = delta_status::describeCircle(center, radius);
+    circle_publisher_->publish(command);
+
+    RCLCPP_INFO(get_logger(),
+                "Drawing continuous circle: center=(%.2f, %.2f, %.2f), "
+                "radius=%.2f mm",
+                center.x, center.y, center.z, radius);
   }
 
   void onTrajectoryStatus(const std_msgs::msg::String::SharedPtr msg) {
-    RCLCPP_INFO(get_logger(), "status from main_node: %s", msg->data.c_str());
-
-    if (isFailureStatus(msg->data)) {
-      if (motion_in_flight_ == MotionKind::kNone) {
-        RCLCPP_DEBUG(get_logger(),
-                     "Ignoring failure with no drawing motion in flight");
-        return;
-      }
-      motion_in_flight_ = MotionKind::kNone;
-      circle_pending_ = false;
-      waypoint_queue_.clear();
-      finishDrawing(false, msg->data);
-      RCLCPP_ERROR(get_logger(), "Drawing sequence stopped: %s",
-                   msg->data.c_str());
+    if (!sequence_.active()) {
       return;
     }
-    if (!isSuccessStatus(msg->data)) {
+    RCLCPP_INFO(get_logger(), "status from main_node: %s", msg->data.c_str());
+
+    const bool is_ours = delta_status::mentions(msg->data, command_in_flight_);
+    switch (delta_status::parseKind(msg->data)) {
+    case delta_status::Kind::kDone:
+      if (is_ours) {
+        sequence_.completeStep();
+        sendNextStep();
+      }
+      return;
+    case delta_status::Kind::kRejected:
+      if (is_ours) {
+        finishDrawing(false, msg->data);
+      }
+      return;
+    case delta_status::Kind::kFailed:
+      // Failures carry no command, but only the active motion can fail.
+      finishDrawing(false, msg->data);
+      return;
+    case delta_status::Kind::kUnknown:
       RCLCPP_WARN(get_logger(), "Ignoring unrecognized trajectory status");
       return;
     }
-    if (motion_in_flight_ == MotionKind::kNone) {
-      RCLCPP_DEBUG(get_logger(),
-                   "Ignoring status with no drawing segment in flight");
-      return;
-    }
-
-    if (motion_in_flight_ == MotionKind::kLine) {
-      if (waypoint_queue_.empty()) {
-        RCLCPP_ERROR(get_logger(), "Line completed with no queued target");
-        motion_in_flight_ = MotionKind::kNone;
-        return;
-      }
-      current_point_ = waypoint_queue_.front();
-      waypoint_queue_.pop_front();
-      motion_in_flight_ = MotionKind::kNone;
-      if (circle_pending_) {
-        publishCircle();
-        return;
-      }
-    } else {
-      motion_in_flight_ = MotionKind::kNone;
-      circle_pending_ = false;
-    }
-    publishNextSegment();
   }
 
   void onDrawCommand(const my_delta_robot::msg::Posicionxyz::SharedPtr msg) {
-    if (!commandCanStart("Draw command")) {
+    if (sequence_.active()) {
+      RCLCPP_WARN(get_logger(), "Draw command rejected because a drawing "
+                                "command is already active");
       return;
     }
 
@@ -210,7 +207,7 @@ private:
       return;
     }
 
-    const auto type = static_cast<DrawCommandType>(static_cast<int>(msg->type));
+    const auto type = static_cast<DrawCommandType>(msg->type);
     switch (type) {
     case DrawCommandType::kCurrentPoint:
       setCurrentPoint(value);
@@ -224,41 +221,30 @@ private:
       setOffset(draw_offset_mm_, msg->x0, "Draw Z offset");
       return;
     case DrawCommandType::kDrawRectangle:
-      startDrawing("rectangle");
-      replaceQueue(delta_drawing::rectanglePath(path_points_, draw_offset_mm_,
-                                                current_point_));
-      RCLCPP_INFO(get_logger(), "Rectangle path queued");
-      break;
+      startDrawing(
+          "rectangle",
+          delta_drawing::lineSteps(delta_drawing::rectanglePath(
+              path_points_, draw_offset_mm_, sequence_.currentPoint())));
+      return;
     case DrawCommandType::kDrawTriangle:
-      startDrawing("triangle");
-      replaceQueue(delta_drawing::trianglePath(path_points_, draw_offset_mm_,
-                                               current_point_));
-      RCLCPP_INFO(get_logger(), "Triangle path queued");
-      break;
+      startDrawing(
+          "triangle",
+          delta_drawing::lineSteps(delta_drawing::trianglePath(
+              path_points_, draw_offset_mm_, sequence_.currentPoint())));
+      return;
     case DrawCommandType::kDrawCircle: {
-      startDrawing("circle");
-      circle_center_mm_ = {
-          circle_reference_mm_.x,
-          circle_reference_mm_.y,
-          circle_reference_mm_.z - draw_offset_mm_,
-      };
-      circle_pending_ = true;
-      waypoint_queue_.clear();
-      enqueuePoint({circle_center_mm_.x + circle_radius_mm_,
-                    circle_center_mm_.y, circle_center_mm_.z});
-      enqueuePoint(current_point_);
-      RCLCPP_INFO(get_logger(),
-                  "Continuous circle queued: radius=%.2f mm at 1 kHz",
-                  circle_radius_mm_);
-      break;
+      const Point center{circle_reference_mm_.x, circle_reference_mm_.y,
+                         circle_reference_mm_.z - draw_offset_mm_};
+      startDrawing("circle",
+                   delta_drawing::circleSteps(center, circle_radius_mm_,
+                                              sequence_.currentPoint()));
+      return;
     }
     default:
       RCLCPP_WARN(get_logger(), "Unknown set_current_point type: %lld",
                   static_cast<long long>(msg->type));
       return;
     }
-
-    publishNextSegment();
   }
 
   void setCurrentPoint(const Point &requested) {
@@ -268,13 +254,13 @@ private:
                    requested.z, kWorkspaceMinZMm, kWorkspaceMaxZMm);
       return;
     }
-    current_point_ = requested;
+    sequence_.setCurrentPoint(requested);
     RCLCPP_INFO(get_logger(), "Current point set to (%.2f, %.2f, %.2f)",
-                current_point_.x, current_point_.y, current_point_.z);
+                requested.x, requested.y, requested.z);
   }
 
   void setPathPoint(DrawCommandType type, const Point &point) {
-    const auto index = static_cast<std::size_t>(static_cast<int>(type));
+    const auto index = static_cast<std::size_t>(type);
     path_points_[index] = point;
     RCLCPP_INFO(get_logger(), "Path point %c updated to (%.2f, %.2f, %.2f)",
                 static_cast<char>('A' + index), point.x, point.y, point.z);
@@ -289,57 +275,46 @@ private:
     RCLCPP_INFO(get_logger(), "%s set to %.2f mm", label, destination);
   }
 
-  void publishCircle() {
-    my_delta_robot::msg::CircleXYZ command;
-    command.center_x = circle_center_mm_.x;
-    command.center_y = circle_center_mm_.y;
-    command.center_z = circle_center_mm_.z;
-    command.radius = circle_radius_mm_;
-    command.clockwise = false;
-    circle_publisher_->publish(command);
-    motion_in_flight_ = MotionKind::kCircle;
-    RCLCPP_INFO(get_logger(),
-                "Drawing continuous circle: center=(%.2f, %.2f, %.2f), "
-                "radius=%.2f mm",
-                circle_center_mm_.x, circle_center_mm_.y, circle_center_mm_.z,
-                circle_radius_mm_);
+  void startDrawing(const std::string &name,
+                    const std::vector<delta_drawing::DrawStep> &steps) {
+    sequence_.begin(name, steps);
+    RCLCPP_INFO(get_logger(), "Drawing %s", name.c_str());
+    publishDrawingStatus("STARTED: " + name);
+    sendNextStep();
   }
 
-  void startDrawing(const std::string &name) {
-    active_drawing_ = name;
-    std_msgs::msg::String status;
-    status.data = "STARTED: " + name;
-    drawing_status_publisher_->publish(status);
-  }
-
-  void finishDrawing(bool success, const std::string &detail) {
-    if (active_drawing_.empty()) {
+  void finishDrawing(bool success, const std::string &detail = "") {
+    const std::string name = sequence_.name();
+    sequence_.clear();
+    command_in_flight_.clear();
+    if (success) {
+      publishDrawingStatus("DONE: " + name);
       return;
     }
+    RCLCPP_ERROR(get_logger(), "Drawing sequence stopped: %s", detail.c_str());
+    publishDrawingStatus("FAILED: " + name + " - " + detail);
+  }
+
+  void publishDrawingStatus(const std::string &text) {
     std_msgs::msg::String status;
-    status.data = (success ? "DONE: " : "FAILED: ") + active_drawing_;
-    if (!success && !detail.empty()) {
-      status.data += " - " + detail;
-    }
+    status.data = text;
     drawing_status_publisher_->publish(status);
-    active_drawing_.clear();
   }
 
   double draw_offset_mm_{20.0};
-  MotionKind motion_in_flight_{MotionKind::kNone};
-  bool circle_pending_{false};
   double circle_radius_mm_{kDefaultCircleRadiusMm};
 
-  std::deque<Point> waypoint_queue_;
-  Point current_point_{0.0, 0.0, -375.0};
   std::array<Point, 4> path_points_;
   Point circle_reference_mm_{-100.0, -100.0, -453.0};
-  Point circle_center_mm_;
-  std::string active_drawing_;
+
+  delta_drawing::DrawingSequence sequence_;
+  std::string command_in_flight_; // As main_node names it in /status_delta.
 
   rclcpp::Subscription<my_delta_robot::msg::Posicionxyz>::SharedPtr
       draw_command_subscription_;
   rclcpp::Subscription<std_msgs::msg::String>::SharedPtr status_subscription_;
+  rclcpp::Subscription<sensor_msgs::msg::JointState>::SharedPtr
+      joint_state_subscription_;
   rclcpp::Publisher<my_delta_robot::msg::LinearSpeedXYZ>::SharedPtr
       segment_publisher_;
   rclcpp::Publisher<my_delta_robot::msg::CircleXYZ>::SharedPtr

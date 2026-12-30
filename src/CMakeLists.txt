@@ -51,7 +51,10 @@ install(PROGRAMS
 )
 
 install(FILES
+  python_scripts/gui_robot_node.py
+  python_scripts/gui_widgets.py
   python_scripts/ros_bootstrap.py
+  python_scripts/status_protocol.py
   python_scripts/ui_config.py
   DESTINATION lib/${PROJECT_NAME}
 )

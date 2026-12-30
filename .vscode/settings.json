@@ -1,5 +1,7 @@
 {
   "cmake.sourceDirectory": "${workspaceFolder}/src",
   "cmake.configureOnOpen": false,
-  "C_Cpp.default.compileCommands": "${workspaceFolder}/build/my_delta_robot/compile_commands.json"
+  "C_Cpp.default.compileCommands": "${workspaceFolder}/build/my_delta_robot/compile_commands.json",
+  "python-envs.defaultEnvManager": "ms-python.python:conda",
+  "python-envs.defaultPackageManager": "ms-python.python:conda"
 }

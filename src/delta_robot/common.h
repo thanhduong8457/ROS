@@ -37,6 +37,10 @@ struct Point {
   }
 };
 
+constexpr Point scaled(const Point &point, double factor) {
+  return {point.x * factor, point.y * factor, point.z * factor};
+}
+
 struct Theta {
   double angle1{0.0};
   double angle2{0.0};

@@ -187,6 +187,12 @@ def generate_launch_description():
                 executable="gui_user_interface_node.py",
                 name="gui_user_interface_node",
                 output="screen",
+                parameters=[
+                    {
+                        "max_velocity_mm_s": max_velocity_mm_s,
+                        "max_acceleration_mm_s2": max_acceleration_mm_s2,
+                    }
+                ],
                 condition=IfCondition(gui),
             ),
         ]

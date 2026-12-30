@@ -72,6 +72,7 @@ flowchart LR
     DRAW_STATUS --> GUI
     DRAW_STATUS --> TUI
     JOINTS --> GUI
+    JOINTS --> DRAW
     JOINTS --> RSP
     RSP --> RVIZ
 ```
@@ -82,7 +83,7 @@ flowchart LR
 |---|---|
 | `bringup.launch.py` | Start the model, motion nodes, and optional UI/RViz processes |
 | `main_node` | Own current TCP state, execute planned trajectories and live Cartesian jogging, publish samples and motion status |
-| `draw_node` | Convert shape requests into a guarded sequence of line/circle commands |
+| `draw_node` | Follow the live TCP and convert shape requests into a guarded sequence of line/circle commands |
 | trajectory planner | Generate bounded, time-stamped line and circle samples |
 | kinematics model | Compute checked inverse kinematics and mapped joint positions |
 | GUI | Validate operator input, publish commands, and display live state/status |
@@ -104,6 +105,22 @@ flowchart LR
 
 Keeping state ownership in `main_node` prevents a delayed UI sample or arbitrary
 caller start from teleporting `/joint_states`.
+
+## Source layout
+
+The nodes only translate between ROS messages and the ROS-free core in
+`src/delta_robot/`, which the unit tests cover directly.
+
+| File | Contents |
+|---|---|
+| `delta_robot.cpp` | Inverse kinematics and 12-joint mapping |
+| `motion_planner.cpp` | Line and circle trajectory planning |
+| `motion_execution.hpp` | `TrajectoryPlayer` and `JogSession`, used by `main_node` |
+| `drawing_sequence.hpp`, `shape_path.hpp` | Drawing steps and shape geometry, used by `draw_node` |
+| `motion_status.hpp` | `/status_delta` text format, shared by both nodes |
+| `python_scripts/status_protocol.py` | Python parser for both status topics |
+| `python_scripts/gui_robot_node.py` | ROS side of the graphical panel |
+| `python_scripts/gui_user_interface_node.py`, `gui_widgets.py` | Tkinter side of the graphical panel |
 
 ## Press-and-hold Cartesian jogging
 
@@ -148,7 +165,9 @@ sequenceDiagram
     Client->>Main: LinearSpeedXYZ target (mm)
     Main->>Main: Read authoritative current TCP
     Main->>Planner: Plan current TCP to target (m)
-    alt Invalid request or plan
+    alt Another motion is active
+        Main->>Status: REJECTED with command
+    else Invalid request or plan
         Main->>Status: FAILED with reason
     else Plan created
         loop Preflight every sample
@@ -188,8 +207,8 @@ sequenceDiagram
         Draw->>DrawStatus: STARTED
         Draw->>Main: First line target
         loop Each line waypoint
-            Main->>MotionStatus: DONE or FAILED
-            alt Failed
+            Main->>MotionStatus: DONE, FAILED, or REJECTED
+            alt Failed or rejected
                 Draw->>Draw: Clear remaining sequence
                 Draw->>DrawStatus: FAILED
             else More waypoints
@@ -235,7 +254,9 @@ discovery handle startup ordering without a hard-coded delay.
 
 ## Current protocol limitation
 
-`/status_delta` and `/drawing_status` are human-readable strings. They are
+`/status_delta` and `/drawing_status` are human-readable strings. `DONE` and
+`REJECTED` name their command, so `draw_node` ignores those of other clients;
+`FAILED` carries only a reason. They are
 adequate for the current single-command simulation UI, but they have no goal
 identifier, typed result, general trajectory cancellation, or robust
 multi-client arbitration. Cartesian jogging has a dedicated `STOP` command and

@@ -2,6 +2,7 @@ set(LIBRARY_NAME delta_robot)
 
 add_library(${LIBRARY_NAME} STATIC
   delta_robot.cpp
+  motion_planner.cpp
 )
 
 target_include_directories(${LIBRARY_NAME} PUBLIC

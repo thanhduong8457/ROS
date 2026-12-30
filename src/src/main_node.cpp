@@ -3,22 +3,22 @@
 #include <cmath>
 #include <cstdint>
 #include <functional>
-#include <iterator>
 #include <memory>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <utility>
-#include <vector>
 
 #include "rclcpp/rclcpp.hpp"
 #include "sensor_msgs/msg/joint_state.hpp"
 #include "std_msgs/msg/string.hpp"
 
-#include "cartesian_jog.hpp"
 #include "command_validation.hpp"
 #include "delta_robot.h"
 #include "joint_state_config.hpp"
+#include "motion_execution.hpp"
 #include "motion_planner.hpp"
+#include "motion_status.hpp"
 #include "my_delta_robot/msg/cartesian_jog.hpp"
 #include "my_delta_robot/msg/circle_xyz.hpp"
 #include "my_delta_robot/msg/linear_speed_xyz.hpp"
@@ -26,13 +26,11 @@
 
 namespace {
 
-using SteadyClock = std::chrono::steady_clock;
+using delta_motion::SteadyClock;
 
 constexpr auto kMotionTick = std::chrono::milliseconds(1);
 constexpr auto kIdleStatePublishPeriod = std::chrono::milliseconds(200);
-constexpr auto kJogCommandTimeout = std::chrono::milliseconds(300);
 constexpr double kMotionSamplePeriodSec = 0.001;
-constexpr double kMaximumJogTickSec = 0.02;
 constexpr double kDefaultVelocityMmS = 5000.0;
 constexpr double kDefaultAccelerationMmS2 = 100.0;
 constexpr double kDeclaredStartToleranceM = 1e-4;
@@ -41,15 +39,42 @@ constexpr double kCircleStartToleranceM = 1e-6;
 static_assert(DeltaRobot::kJointCount == delta_robot_config::kNumJoints);
 
 Point millimetresToMetres(const Point &point_mm) {
-  return {point_mm.x * mmtm, point_mm.y * mmtm, point_mm.z * mmtm};
+  return scaled(point_mm, mmtm);
 }
 
 Point metresToMillimetres(const Point &point_m) {
-  return {point_m.x * mtmm, point_m.y * mtmm, point_m.z * mtmm};
+  return scaled(point_m, mtmm);
+}
+
+struct JogDirection {
+  Point unit;
+  const char *name;
+};
+
+std::optional<JogDirection> decodeJogDirection(std::uint8_t command) {
+  using my_delta_robot::msg::CartesianJog;
+  switch (command) {
+  case CartesianJog::FORWARD:
+    return JogDirection{{0.0, 1.0, 0.0}, "forward (+Y)"};
+  case CartesianJog::BACK:
+    return JogDirection{{0.0, -1.0, 0.0}, "back (-Y)"};
+  case CartesianJog::LEFT:
+    return JogDirection{{-1.0, 0.0, 0.0}, "left (-X)"};
+  case CartesianJog::RIGHT:
+    return JogDirection{{1.0, 0.0, 0.0}, "right (+X)"};
+  case CartesianJog::UP:
+    return JogDirection{{0.0, 0.0, 1.0}, "up (+Z)"};
+  case CartesianJog::DOWN:
+    return JogDirection{{0.0, 0.0, -1.0}, "down (-Z)"};
+  default:
+    return std::nullopt;
+  }
 }
 
 } // namespace
 
+// Owns the TCP: validates commands, executes one motion at a time, and
+// publishes joint states and motion status.
 class MainNode : public rclcpp::Node {
 public:
   MainNode() : Node("main_node") {
@@ -110,6 +135,8 @@ public:
   }
 
 private:
+  enum class MotionMode { kIdle, kTrajectory, kJog };
+
   bool calculateJointPositions(const Point &tcp_m,
                                DeltaRobot::JointPositions &positions,
                                std::string &error) const {
@@ -126,6 +153,7 @@ private:
     return true;
   }
 
+  // Moves the model to tcp_m, or leaves it unchanged when unreachable.
   bool setJointStateFromTcp(const Point &tcp_m) {
     DeltaRobot::JointPositions positions{};
     std::string error;
@@ -146,21 +174,21 @@ private:
   }
 
   void onIdleStateTimer() {
-    if (motion_active_) {
-      return;
+    if (mode_ == MotionMode::kIdle) {
+      publishCurrentJointState();
     }
-    publishCurrentJointState();
   }
 
   void
   onSegmentCommand(const my_delta_robot::msg::LinearSpeedXYZ::SharedPtr msg) {
-    if (motion_active_) {
-      RCLCPP_WARN(get_logger(), "Motion already active; new segment rejected");
-      return;
-    }
-
     const Point declared_start_mm(msg->xo, msg->yo, msg->zo);
     const Point target_mm(msg->xf, msg->yf, msg->zf);
+    const std::string description = delta_status::describeLine(
+        metresToMillimetres(current_tcp_m_), target_mm);
+    if (mode_ != MotionMode::kIdle) {
+      publishRejection(description);
+      return;
+    }
     if (!delta_robot_validation::isFinitePoint(target_mm)) {
       publishFailure("Segment target coordinates must be finite");
       return;
@@ -184,7 +212,9 @@ private:
       }
     }
 
-    startTrajectory(target_mm);
+    startPlan(planner_.planLine(current_tcp_m_, millimetresToMetres(target_mm),
+                                motion_limits_, kMotionSamplePeriodSec),
+              description);
   }
 
   void onJogCommand(const my_delta_robot::msg::CartesianJog::SharedPtr msg) {
@@ -193,9 +223,20 @@ private:
       return;
     }
 
-    Point direction;
-    std::string direction_name;
-    if (!decodeJogDirection(msg->command, direction, direction_name)) {
+    const auto direction = decodeJogDirection(msg->command);
+    const std::string description =
+        std::string("jog ") + (direction ? direction->name : "unknown") +
+        " at " + std::to_string(static_cast<double>(msg->speed_mm_s)) + " mm/s";
+    // Check for another active motion before validating: a FAILED status would
+    // be mistaken for a failure of that motion.
+    const bool refreshes_active_jog =
+        mode_ == MotionMode::kJog && msg->command == jog_.command();
+    if (mode_ != MotionMode::kIdle && !refreshes_active_jog) {
+      publishRejection(description);
+      return;
+    }
+
+    if (!direction) {
       publishFailure("Unknown Cartesian jog direction");
       return;
     }
@@ -210,45 +251,25 @@ private:
       return;
     }
 
-    const auto command_time = SteadyClock::now();
-    if (jog_active_) {
-      if (msg->command != active_jog_command_) {
-        RCLCPP_WARN(get_logger(),
-                    "A different Cartesian jog direction is already active");
-        return;
-      }
-      requested_jog_speed_mps_ = speed_mps;
-      last_jog_command_at_ = command_time;
-      return;
-    }
-    if (motion_active_) {
-      RCLCPP_WARN(get_logger(),
-                  "Motion already active; Cartesian jog rejected");
+    if (refreshes_active_jog) {
+      jog_.refresh(speed_mps, SteadyClock::now());
       return;
     }
 
-    active_jog_command_ = msg->command;
-    jog_direction_ = direction;
-    requested_jog_speed_mps_ = speed_mps;
-    current_jog_speed_mps_ = 0.0;
-    last_jog_command_at_ = command_time;
-    last_jog_tick_at_ = command_time;
-    active_motion_description_ =
-        "jog " + direction_name + " at " +
-        std::to_string(static_cast<double>(msg->speed_mm_s)) + " mm/s";
-    jog_active_ = true;
-    motion_active_ = true;
-
+    jog_.start(msg->command, direction->unit, speed_mps, SteadyClock::now());
+    active_motion_description_ = description;
+    mode_ = MotionMode::kJog;
     RCLCPP_INFO(get_logger(), "Started %s", active_motion_description_.c_str());
   }
 
   void onCircleCommand(const my_delta_robot::msg::CircleXYZ::SharedPtr msg) {
-    if (motion_active_) {
-      RCLCPP_WARN(get_logger(), "Motion already active; circle rejected");
+    const Point center_mm(msg->center_x, msg->center_y, msg->center_z);
+    const std::string description =
+        delta_status::describeCircle(center_mm, msg->radius);
+    if (mode_ != MotionMode::kIdle) {
+      publishRejection(description);
       return;
     }
-
-    const Point center_mm(msg->center_x, msg->center_y, msg->center_z);
     if (!delta_robot_validation::isFinitePoint(center_mm) ||
         !std::isfinite(msg->radius) || msg->radius <= 0.0) {
       publishFailure(
@@ -261,25 +282,18 @@ private:
     const Point circle_start_m{center_m.x + radius_m, center_m.y, center_m.z};
     if (!delta_robot_validation::pointsNear(current_tcp_m_, circle_start_m,
                                             kCircleStartToleranceM)) {
-      const Point current_mm = metresToMillimetres(current_tcp_m_);
-      const Point circle_start_mm = metresToMillimetres(circle_start_m);
-      publishFailure("Circle requires TCP at its start point; current=(" +
-                     std::to_string(current_mm.x) + ", " +
-                     std::to_string(current_mm.y) + ", " +
-                     std::to_string(current_mm.z) + ") mm, required=(" +
-                     std::to_string(circle_start_mm.x) + ", " +
-                     std::to_string(circle_start_mm.y) + ", " +
-                     std::to_string(circle_start_mm.z) + ") mm");
+      publishFailure(
+          "Circle requires TCP at its start point; current=" +
+          delta_status::formatPoint(metresToMillimetres(current_tcp_m_)) +
+          " mm, required=" +
+          delta_status::formatPoint(metresToMillimetres(circle_start_m)) +
+          " mm");
       return;
     }
 
-    delta_motion::CartesianTrajectoryGenerator generator;
-    auto plan = generator.planCircle(center_m, radius_m, msg->clockwise,
-                                     motion_limits_, kMotionSamplePeriodSec);
-    startPlan(std::move(plan), "circle center=(" + std::to_string(center_mm.x) +
-                                   ", " + std::to_string(center_mm.y) + ", " +
-                                   std::to_string(center_mm.z) +
-                                   "), radius=" + std::to_string(msg->radius));
+    startPlan(planner_.planCircle(center_m, radius_m, msg->clockwise,
+                                  motion_limits_, kMotionSamplePeriodSec),
+              description);
   }
 
   void
@@ -297,21 +311,9 @@ private:
                 msg->vmax, msg->amax);
   }
 
-  void startTrajectory(const Point &target_mm) {
-    const Point start_m = current_tcp_m_;
-    const Point start_mm = metresToMillimetres(start_m);
-    delta_motion::CartesianTrajectoryGenerator generator;
-    auto plan = generator.planLine(start_m, millimetresToMetres(target_mm),
-                                   motion_limits_, kMotionSamplePeriodSec);
-    startPlan(std::move(plan), "line (" + std::to_string(start_mm.x) + ", " +
-                                   std::to_string(start_mm.y) + ", " +
-                                   std::to_string(start_mm.z) + ") -> (" +
-                                   std::to_string(target_mm.x) + ", " +
-                                   std::to_string(target_mm.y) + ", " +
-                                   std::to_string(target_mm.z) + ")");
-  }
-
-  void startPlan(delta_motion::PlanResult plan, std::string description) {
+  // Starts a plan only when every sample is reachable.
+  void startPlan(delta_motion::PlanResult plan,
+                 const std::string &description) {
     if (!plan.ok) {
       publishFailure("Trajectory rejected: " + plan.error);
       return;
@@ -331,211 +333,124 @@ private:
       }
     }
 
-    active_motion_description_ = std::move(description);
-    active_samples_ = std::move(plan.samples);
-    last_published_sample_index_ = 0;
-    motion_started_at_ = SteadyClock::now();
-    motion_active_ = true;
-    if (!publishSample(active_samples_.front())) {
+    const auto sample_count = plan.samples.size();
+    if (!publishSample(plan.samples.front())) {
       publishFailure("Unable to publish first trajectory sample");
-      stopMotion();
       return;
     }
+    trajectory_.start(std::move(plan.samples), SteadyClock::now());
+    active_motion_description_ = description;
+    mode_ = MotionMode::kTrajectory;
 
     RCLCPP_INFO(get_logger(), "Started %s: %zu samples, %.4f s",
-                active_motion_description_.c_str(), active_samples_.size(),
-                active_samples_.back().time_s);
+                active_motion_description_.c_str(), sample_count,
+                plan.duration_s);
   }
 
   void onMotionTimer() {
-    if (!motion_active_) {
+    switch (mode_) {
+    case MotionMode::kIdle:
       return;
-    }
-    if (jog_active_) {
+    case MotionMode::kTrajectory:
+      updateActiveTrajectory();
+      return;
+    case MotionMode::kJog:
       updateActiveJog();
       return;
     }
-    if (active_samples_.empty()) {
+  }
+
+  void updateActiveTrajectory() {
+    const auto *sample = trajectory_.nextDue(SteadyClock::now());
+    if (sample == nullptr) {
       return;
     }
-
-    const double elapsed_seconds =
-        std::chrono::duration<double>(SteadyClock::now() - motion_started_at_)
-            .count();
-    const auto first_future_sample = std::upper_bound(
-        active_samples_.begin(), active_samples_.end(), elapsed_seconds,
-        [](double elapsed, const delta_motion::TrajectorySample &sample) {
-          return elapsed < sample.time_s;
-        });
-    const auto selected = first_future_sample == active_samples_.begin()
-                              ? active_samples_.begin()
-                              : std::prev(first_future_sample);
-    const auto selected_index = static_cast<std::size_t>(
-        std::distance(active_samples_.begin(), selected));
-
-    if (selected_index == last_published_sample_index_) {
-      return;
-    }
-
-    if (!publishSample(*selected)) {
+    if (!publishSample(*sample)) {
       publishFailure("Joint mapping failed during motion");
       stopMotion();
       return;
     }
-    last_published_sample_index_ = selected_index;
-
-    if (selected_index + 1U == active_samples_.size()) {
+    if (trajectory_.finished()) {
       publishSuccess();
       stopMotion();
     }
   }
 
-  bool publishSample(const delta_motion::TrajectorySample &sample) {
-    DeltaRobot::JointPositions joint_positions{};
-    std::string error;
-    if (!calculateJointPositions(sample.position_m, joint_positions, error)) {
-      RCLCPP_ERROR(get_logger(), "Joint mapping failed during motion: %s",
-                   error.c_str());
-      return false;
-    }
-
-    std::copy(joint_positions.begin(), joint_positions.end(),
-              joint_state_.position.begin());
-    current_tcp_m_ = sample.position_m;
-    joint_state_.header.stamp = now();
-    joint_states_publisher_->publish(joint_state_);
-
-    my_delta_robot::msg::VmaxAmax profile;
-    profile.vmax = sample.path_velocity_mps * mtmm;
-    profile.amax = sample.path_acceleration_mps2 * mtmm;
-    profile_publisher_->publish(profile);
-    return true;
-  }
-
-  bool decodeJogDirection(std::uint8_t command, Point &direction,
-                          std::string &name) const {
-    switch (command) {
-    case my_delta_robot::msg::CartesianJog::FORWARD:
-      direction = {0.0, 1.0, 0.0};
-      name = "forward (+Y)";
-      return true;
-    case my_delta_robot::msg::CartesianJog::BACK:
-      direction = {0.0, -1.0, 0.0};
-      name = "back (-Y)";
-      return true;
-    case my_delta_robot::msg::CartesianJog::LEFT:
-      direction = {-1.0, 0.0, 0.0};
-      name = "left (-X)";
-      return true;
-    case my_delta_robot::msg::CartesianJog::RIGHT:
-      direction = {1.0, 0.0, 0.0};
-      name = "right (+X)";
-      return true;
-    case my_delta_robot::msg::CartesianJog::UP:
-      direction = {0.0, 0.0, 1.0};
-      name = "up (+Z)";
-      return true;
-    case my_delta_robot::msg::CartesianJog::DOWN:
-      direction = {0.0, 0.0, -1.0};
-      name = "down (-Z)";
-      return true;
-    default:
-      return false;
-    }
-  }
-
   void updateActiveJog() {
-    const auto tick_time = SteadyClock::now();
-    if ((tick_time - last_jog_command_at_) > kJogCommandTimeout) {
+    const auto now = SteadyClock::now();
+    if (jog_.timedOut(now)) {
       publishFailure(
           "Cartesian jog stopped because the UI heartbeat timed out");
-      publishStoppedProfile();
+      publishProfile(0.0, 0.0);
       stopMotion();
       return;
     }
 
-    const double elapsed_s = std::min(
-        std::chrono::duration<double>(tick_time - last_jog_tick_at_).count(),
-        kMaximumJogTickSec);
-    last_jog_tick_at_ = tick_time;
-    if (elapsed_s <= 0.0) {
-      return;
-    }
-
-    const auto step = delta_motion::advanceJog(
-        current_tcp_m_, jog_direction_, current_jog_speed_mps_,
-        requested_jog_speed_mps_, motion_limits_.max_acceleration_mps2,
-        elapsed_s);
-    delta_motion::TrajectorySample sample;
-    sample.position_m = step.position_m;
-    sample.velocity_mps = {
-        jog_direction_.x * step.speed_mps,
-        jog_direction_.y * step.speed_mps,
-        jog_direction_.z * step.speed_mps,
-    };
-    sample.acceleration_mps2 = {
-        jog_direction_.x * step.acceleration_mps2,
-        jog_direction_.y * step.acceleration_mps2,
-        jog_direction_.z * step.acceleration_mps2,
-    };
-    sample.path_velocity_mps = step.speed_mps;
-    sample.path_acceleration_mps2 = step.acceleration_mps2;
-
-    if (!publishSample(sample)) {
+    const auto sample =
+        jog_.advance(current_tcp_m_, motion_limits_.max_acceleration_mps2, now);
+    if (sample && !publishSample(*sample)) {
       publishFailure("Cartesian jog stopped at the workspace boundary");
-      publishStoppedProfile();
+      publishProfile(0.0, 0.0);
       stopMotion();
-      return;
     }
-    current_jog_speed_mps_ = step.speed_mps;
   }
 
   void stopActiveJog(const std::string &reason) {
-    if (!jog_active_) {
+    if (mode_ != MotionMode::kJog) {
       return;
     }
-    const Point current_mm = metresToMillimetres(current_tcp_m_);
-    active_motion_description_ += " stopped (" + reason + ") at (" +
-                                  std::to_string(current_mm.x) + ", " +
-                                  std::to_string(current_mm.y) + ", " +
-                                  std::to_string(current_mm.z) + ") mm";
-    publishStoppedProfile();
+    active_motion_description_ +=
+        " stopped (" + reason + ") at " +
+        delta_status::formatPoint(metresToMillimetres(current_tcp_m_)) + " mm";
+    publishProfile(0.0, 0.0);
     publishSuccess();
     stopMotion();
   }
 
-  void publishStoppedProfile() {
+  bool publishSample(const delta_motion::TrajectorySample &sample) {
+    if (!setJointStateFromTcp(sample.position_m)) {
+      return false;
+    }
+    publishCurrentJointState();
+    publishProfile(sample.path_velocity_mps, sample.path_acceleration_mps2);
+    return true;
+  }
+
+  void publishProfile(double velocity_mps, double acceleration_mps2) {
     my_delta_robot::msg::VmaxAmax profile;
-    profile.vmax = 0.0;
-    profile.amax = 0.0;
+    profile.vmax = velocity_mps * mtmm;
+    profile.amax = acceleration_mps2 * mtmm;
     profile_publisher_->publish(profile);
   }
 
   void publishSuccess() {
-    std_msgs::msg::String status;
-    status.data = "DONE " + active_motion_description_;
-    status_publisher_->publish(status);
+    publishStatus(delta_status::done(active_motion_description_));
   }
 
   void publishFailure(const std::string &reason) {
     RCLCPP_ERROR(get_logger(), "%s", reason.c_str());
+    publishStatus(delta_status::failed(reason));
+  }
+
+  void publishRejection(const std::string &command) {
+    const std::string status = delta_status::rejected(command);
+    RCLCPP_WARN(get_logger(), "%s", status.c_str());
+    publishStatus(status);
+  }
+
+  void publishStatus(const std::string &text) {
     std_msgs::msg::String status;
-    status.data = "FAILED: " + reason;
+    status.data = text;
     status_publisher_->publish(status);
   }
 
   void stopMotion() {
-    motion_active_ = false;
-    jog_active_ = false;
-    active_jog_command_ = my_delta_robot::msg::CartesianJog::STOP;
-    jog_direction_ = {};
-    requested_jog_speed_mps_ = 0.0;
-    current_jog_speed_mps_ = 0.0;
-    active_samples_.clear();
-    last_published_sample_index_ = 0;
+    mode_ = MotionMode::kIdle;
+    trajectory_.clear();
   }
 
   DeltaRobot robot_;
+  delta_motion::CartesianTrajectoryGenerator planner_;
   delta_motion::MotionLimits motion_limits_{
       kDefaultVelocityMmS * mmtm,
       kDefaultAccelerationMmS2 * mmtm,
@@ -546,18 +461,10 @@ private:
   rclcpp::TimerBase::SharedPtr motion_timer_;
   rclcpp::TimerBase::SharedPtr idle_state_timer_;
 
-  bool motion_active_{false};
-  bool jog_active_{false};
-  std::uint8_t active_jog_command_{my_delta_robot::msg::CartesianJog::STOP};
-  Point jog_direction_;
-  double requested_jog_speed_mps_{0.0};
-  double current_jog_speed_mps_{0.0};
-  SteadyClock::time_point last_jog_command_at_{};
-  SteadyClock::time_point last_jog_tick_at_{};
-  std::size_t last_published_sample_index_{0};
-  SteadyClock::time_point motion_started_at_{};
+  MotionMode mode_{MotionMode::kIdle};
   std::string active_motion_description_;
-  std::vector<delta_motion::TrajectorySample> active_samples_;
+  delta_motion::TrajectoryPlayer trajectory_;
+  delta_motion::JogSession jog_;
 
   rclcpp::Subscription<my_delta_robot::msg::LinearSpeedXYZ>::SharedPtr
       segment_subscription_;

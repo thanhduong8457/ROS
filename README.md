@@ -54,8 +54,8 @@ edits:
 | `gui` | `true` | Start graphical controls |
 | `rviz` | `true` | Start RViz |
 | `use_sim_time` | `false` | Use `/clock` |
-| `max_velocity_mm_s` | `5000.0` | Initial path velocity limit |
-| `max_acceleration_mm_s2` | `100.0` | Initial path acceleration limit |
+| `max_velocity_mm_s` | `5000.0` | Initial path velocity limit, also shown in the GUI |
+| `max_acceleration_mm_s2` | `100.0` | Initial path acceleration limit, also shown in the GUI |
 | `draw_offset_mm` | `20.0` | Drawing-plane Z offset |
 | `circle_radius_mm` | `25.0` | Circle radius |
 | `circle_center_x_mm` | `-100.0` | Circle center X |
@@ -113,7 +113,7 @@ The home TCP is `(0, 0, -375)` mm; negative Z points downward.
 | `/input_cartesian_jog` | `CartesianJog` | Start, refresh, or stop press-and-hold jogging |
 | `/input_circle` | `CircleXYZ` | Request one continuous circle |
 | `/joint_states` | `sensor_msgs/JointState` | Publish modeled joints and live TCP |
-| `/status_delta` | `std_msgs/String` | Report line, circle, or jog completion/failure |
+| `/status_delta` | `std_msgs/String` | Report line, circle, or jog completion, failure, or rejection |
 | `/drawing_status` | `std_msgs/String` | Report whole-shape progress |
 | `/v_a_out` | `VmaxAmax` | Publish the current path velocity/acceleration |
 
@@ -128,6 +128,14 @@ exposes named constants:
 | `DRAW_RECTANGLE` | `6` | Draw a closed four-sided path |
 | `DRAW_TRIANGLE` | `7` | Draw a closed three-sided path |
 | `DRAW_CIRCLE` | `8` | Draw one smooth continuous circle |
+
+`/status_delta` messages start with `DONE`, `FAILED:`, or `REJECTED:`. A command
+sent while another motion is active is rejected with its own description; the
+active motion continues.
+
+`draw_node` follows the live TCP between drawings, so a shape always returns to
+the position it started from. `SET_CURRENT_POINT` is still accepted, but the next
+`/joint_states` message replaces its value.
 
 For diagrams and execution sequences, see
 [docs/software_architecture.md](docs/software_architecture.md). For current

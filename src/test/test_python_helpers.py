@@ -11,6 +11,14 @@ SCRIPT_DIR = pathlib.Path(__file__).resolve().parents[1] / "python_scripts"
 sys.path.insert(0, str(SCRIPT_DIR))
 
 from ros_bootstrap import _resolve_python_from_shebang  # noqa: E402
+from status_protocol import (  # noqa: E402
+    DrawingStatus,
+    StatusKind,
+    is_rejected_jog,
+    is_rejected_line,
+    parse_drawing_status,
+    parse_motion_status,
+)
 from ui_config import (  # noqa: E402
     JOG_DIRECTIONS,
     SHAPES_BY_KEY,
@@ -90,6 +98,39 @@ class UiConfigTest(unittest.TestCase):
                 "down": 6,
             },
         )
+
+
+class StatusProtocolTest(unittest.TestCase):
+    def test_parses_drawing_status(self) -> None:
+        for text, expected in {
+            "STARTED: circle": DrawingStatus(StatusKind.STARTED, "circle"),
+            "DONE: rectangle": DrawingStatus(StatusKind.DONE, "rectangle"),
+            "FAILED: circle - FAILED: x - y": DrawingStatus(
+                StatusKind.FAILED, "circle"
+            ),
+            "other": DrawingStatus(StatusKind.UNKNOWN, ""),
+        }.items():
+            self.assertEqual(parse_drawing_status(text), expected)
+
+    def test_parses_motion_status(self) -> None:
+        for text, expected in {
+            "DONE line (0, 0, 0) -> (1, 2, 3)": StatusKind.DONE,
+            "FAILED: reason": StatusKind.FAILED,
+            "REJECTED: jog up (+Z) at 5 mm/s - busy": StatusKind.REJECTED,
+            "other": StatusKind.UNKNOWN,
+        }.items():
+            self.assertIs(parse_motion_status(text), expected)
+
+    def test_matches_only_the_rejected_command(self) -> None:
+        line = (
+            "REJECTED: line (0.000000, 0.000000, -375.000000) -> "
+            "(-74.900002, 1.000000, -400.000000) - another motion is active"
+        )
+        self.assertTrue(is_rejected_line(line, (-74.9, 1.0, -400.0)))
+        self.assertFalse(is_rejected_line(line, (-74.8, 1.0, -400.0)))
+        self.assertFalse(is_rejected_line("DONE " + line, (-74.9, 1.0, -400.0)))
+        self.assertFalse(is_rejected_jog(line))
+        self.assertTrue(is_rejected_jog("REJECTED: jog up (+Z) at 5 mm/s - busy"))
 
 
 if __name__ == "__main__":

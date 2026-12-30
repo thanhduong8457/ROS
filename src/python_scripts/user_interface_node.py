@@ -6,6 +6,7 @@ import sys
 import time
 
 from ros_bootstrap import prepare_ros_python_environment
+from status_protocol import StatusKind, parse_drawing_status
 from ui_config import (
     DEFAULT_AMAX,
     DEFAULT_VMAX,
@@ -40,14 +41,10 @@ class UserInterfaceNode(Node):
         self.drawing_result: tuple[bool, str] | None = None
         self.expected_shape: str | None = None
 
-    @staticmethod
-    def _status_shape_name(status: str) -> str:
-        detail = status.partition(":")[2].strip()
-        return detail.split(" - ", maxsplit=1)[0]
-
     def _on_drawing_status(self, msg: String) -> None:
-        shape_name = self._status_shape_name(msg.data)
-        if msg.data.startswith("STARTED:"):
+        status = parse_drawing_status(msg.data)
+        shape_name = status.shape
+        if status.kind is StatusKind.STARTED:
             if self.expected_shape is not None and shape_name != self.expected_shape:
                 self.get_logger().warn(
                     f"Expected {self.expected_shape}, but an external "
@@ -58,7 +55,7 @@ class UserInterfaceNode(Node):
             self.drawing_started = True
             self.drawing_result = None
             self.get_logger().info(msg.data)
-        elif msg.data.startswith(("DONE:", "FAILED:")):
+        elif status.kind in (StatusKind.DONE, StatusKind.FAILED):
             if self.expected_shape is None:
                 self.get_logger().warn(f"Untracked drawing status: {msg.data}")
                 return
@@ -68,7 +65,7 @@ class UserInterfaceNode(Node):
                     f"{self.expected_shape}."
                 )
                 return
-            succeeded = msg.data.startswith("DONE:")
+            succeeded = status.kind is StatusKind.DONE
             self.drawing_busy = False
             self.drawing_started = False
             self.drawing_result = (succeeded, msg.data)
@@ -301,7 +298,9 @@ def main() -> int:
         print("\nExiting user interface.")
     finally:
         node.destroy_node()
-        rclpy.shutdown()
+        # Ctrl+C may already have shut the context down.
+        if rclpy.ok():
+            rclpy.shutdown()
 
     return 0
 

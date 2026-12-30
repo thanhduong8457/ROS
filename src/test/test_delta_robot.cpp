@@ -4,13 +4,19 @@
 #include "cartesian_jog.hpp"
 #include "command_validation.hpp"
 #include "delta_robot.h"
+#include "drawing_sequence.hpp"
 #include "joint_state_config.hpp"
+#include "motion_execution.hpp"
 #include "motion_planner.hpp"
+#include "motion_status.hpp"
 #include "shape_path.hpp"
 #include <array>
+#include <chrono>
 #include <cmath>
 #include <gtest/gtest.h>
 #include <limits>
+#include <string>
+#include <vector>
 
 TEST(DeltaRobot, CheckedInverseAtHomeIsFiniteAndSymmetric) {
   const DeltaRobot robot;
@@ -121,13 +127,72 @@ TEST(CartesianJog, CapsSpeedAndMovesInNegativeDirection) {
   EXPECT_NEAR(step.acceleration_mps2, 0.1, 1e-12);
 }
 
-TEST(CartesianJog, RecognizesOnlySingleUnitAxisDirections) {
-  EXPECT_TRUE(delta_motion::isUnitAxisDirection(Point(1.0, 0.0, 0.0)));
-  EXPECT_TRUE(delta_motion::isUnitAxisDirection(Point(0.0, -1.0, 0.0)));
-  EXPECT_FALSE(delta_motion::isUnitAxisDirection(Point(0.0, 0.0, 0.0)));
-  EXPECT_FALSE(delta_motion::isUnitAxisDirection(Point(1.0, 1.0, 0.0)));
-  EXPECT_FALSE(delta_motion::isUnitAxisDirection(Point(1.0, 0.5, 0.0)));
-  EXPECT_FALSE(delta_motion::isUnitAxisDirection(Point(0.5, 0.0, 0.0)));
+TEST(JogSession, RampsUpAndTimesOutWithoutRefresh) {
+  using namespace std::chrono_literals;
+  const delta_motion::SteadyClock::time_point start{};
+  const Point tcp(0.0, 0.0, -0.4);
+  delta_motion::JogSession jog;
+  jog.start(4, Point(1.0, 0.0, 0.0), 0.05, start);
+
+  EXPECT_FALSE(jog.advance(tcp, 1.0, start).has_value());
+  const auto step = jog.advance(tcp, 1.0, start + 10ms);
+  ASSERT_TRUE(step.has_value());
+  EXPECT_NEAR(step->path_velocity_mps, 0.01, 1e-12);
+  EXPECT_NEAR(step->position_m.x, 0.00005, 1e-12);
+
+  // A late tick is capped, so a stall cannot make the TCP jump.
+  const auto late = jog.advance(tcp, 1.0, start + 250ms);
+  ASSERT_TRUE(late.has_value());
+  EXPECT_NEAR(late->path_velocity_mps, 0.03, 1e-12);
+
+  EXPECT_FALSE(jog.timedOut(start + 300ms));
+  EXPECT_TRUE(jog.timedOut(start + 301ms));
+  jog.refresh(0.05, start + 290ms);
+  EXPECT_FALSE(jog.timedOut(start + 590ms));
+}
+
+TEST(TrajectoryPlayer, SelectsSamplesByElapsedTimeAndEndsOnLast) {
+  using namespace std::chrono_literals;
+  const delta_motion::SteadyClock::time_point start{};
+  std::vector<delta_motion::TrajectorySample> samples(4);
+  for (std::size_t i = 0; i < samples.size(); ++i) {
+    samples[i].time_s = 0.001 * static_cast<double>(i);
+  }
+  delta_motion::TrajectoryPlayer player;
+  EXPECT_EQ(player.nextDue(start), nullptr);
+  player.start(samples, start);
+
+  EXPECT_EQ(player.nextDue(start), nullptr);
+  const auto *skipped_ahead = player.nextDue(start + 2500us);
+  ASSERT_NE(skipped_ahead, nullptr);
+  EXPECT_DOUBLE_EQ(skipped_ahead->time_s, 0.002);
+  EXPECT_FALSE(player.finished());
+  EXPECT_EQ(player.nextDue(start + 2600us), nullptr);
+
+  const auto *last = player.nextDue(start + 1s);
+  ASSERT_NE(last, nullptr);
+  EXPECT_DOUBLE_EQ(last->time_s, 0.003);
+  EXPECT_TRUE(player.finished());
+}
+
+TEST(MotionStatus, FormatsParsesAndMatchesCommands) {
+  using delta_status::Kind;
+  const Point start(0.0, 0.0, -375.0);
+  const Point target(1.0, 2.0, -400.0);
+  const std::string line = delta_status::describeLine(start, target);
+  EXPECT_EQ(line, "line (0.000000, 0.000000, -375.000000) -> "
+                  "(1.000000, 2.000000, -400.000000)");
+
+  EXPECT_EQ(delta_status::parseKind(delta_status::done(line)), Kind::kDone);
+  EXPECT_EQ(delta_status::parseKind(delta_status::failed("x")), Kind::kFailed);
+  EXPECT_EQ(delta_status::parseKind(delta_status::rejected(line)),
+            Kind::kRejected);
+  EXPECT_EQ(delta_status::parseKind("other"), Kind::kUnknown);
+
+  EXPECT_TRUE(delta_status::mentions(delta_status::done(line),
+                                     delta_status::lineTarget(target)));
+  EXPECT_FALSE(delta_status::mentions(delta_status::done(line),
+                                      delta_status::lineTarget(start)));
 }
 
 TEST(CartesianTrajectory, SamplesStraightLineWithTrapezoidState) {
@@ -299,27 +364,58 @@ TEST(ShapePath, RectangleAndTriangleCloseBeforeReturningHome) {
 
   const auto rectangle = delta_drawing::rectanglePath(corners, 20.0, home);
   ASSERT_EQ(rectangle.size(), 6u);
-  EXPECT_TRUE(delta_drawing::pointsNear(rectangle.front(), rectangle[4]));
-  EXPECT_TRUE(delta_drawing::pointsNear(rectangle.back(), home));
+  EXPECT_EQ(rectangle.front(), rectangle[4]);
+  EXPECT_EQ(rectangle.back(), home);
 
   const auto triangle = delta_drawing::trianglePath(corners, 20.0, home);
   ASSERT_EQ(triangle.size(), 5u);
-  EXPECT_TRUE(delta_drawing::pointsNear(triangle.front(), triangle[3]));
-  EXPECT_TRUE(delta_drawing::pointsNear(triangle.back(), home));
+  EXPECT_EQ(triangle.front(), triangle[3]);
+  EXPECT_EQ(triangle.back(), home);
 }
 
-TEST(ShapePath, CircleUsesExactClosureAndValidatesArguments) {
-  const Point center(-100.0, -100.0, -453.0);
-  const Point home(0.0, 0.0, -375.0);
-  const auto circle = delta_drawing::circlePath(center, 25.0, 20.0, 24, home);
+TEST(DrawingSequence, SkipsReachedLinesButNeverTheCircle) {
+  using Kind = delta_drawing::DrawStep::Kind;
+  const Point center(-100.0, -100.0, -473.0);
+  const Point circle_start(-75.0, -100.0, -473.0);
 
-  ASSERT_EQ(circle.size(), 26u);
-  EXPECT_DOUBLE_EQ(circle.front().x, circle[24].x);
-  EXPECT_DOUBLE_EQ(circle.front().y, circle[24].y);
-  EXPECT_DOUBLE_EQ(circle.front().z, circle[24].z);
-  EXPECT_TRUE(delta_drawing::pointsNear(circle.back(), home));
-  EXPECT_TRUE(delta_drawing::circlePath(center, 0.0, 20.0, 24, home).empty());
-  EXPECT_TRUE(delta_drawing::circlePath(center, 25.0, 20.0, 2, home).empty());
+  delta_drawing::DrawingSequence sequence;
+  sequence.setCurrentPoint(circle_start);
+  sequence.begin("circle",
+                 delta_drawing::circleSteps(center, 25.0, circle_start));
+  ASSERT_NE(sequence.next(), nullptr);
+  EXPECT_EQ(sequence.next()->kind, Kind::kCircle);
+
+  sequence.completeStep();
+  EXPECT_EQ(sequence.next(), nullptr);
+  EXPECT_TRUE(sequence.active());
+  sequence.clear();
+  EXPECT_FALSE(sequence.active());
+}
+
+TEST(DrawingSequence, ApproachesDrawsAndReturns) {
+  using Kind = delta_drawing::DrawStep::Kind;
+  const Point home(0.0, 0.0, -375.0);
+  delta_drawing::DrawingSequence sequence;
+  sequence.setCurrentPoint(home);
+  sequence.begin("circle", delta_drawing::circleSteps(
+                               Point(-100.0, -100.0, -473.0), 25.0, home));
+
+  std::vector<Kind> kinds;
+  while (const auto *step = sequence.next()) {
+    kinds.push_back(step->kind);
+    sequence.completeStep();
+  }
+  EXPECT_EQ(kinds,
+            (std::vector<Kind>{Kind::kLine, Kind::kCircle, Kind::kLine}));
+  EXPECT_EQ(sequence.currentPoint(), home);
+}
+
+TEST(DrawingSequence, TreatsFloat32RoundingAsSameTarget) {
+  delta_drawing::DrawingSequence sequence;
+  sequence.setCurrentPoint(Point(static_cast<float>(-74.9), 0.0, -400.0));
+  sequence.begin("line",
+                 {delta_drawing::DrawStep::line(Point(-74.9, 0.0, -400.0))});
+  EXPECT_EQ(sequence.next(), nullptr);
 }
 
 TEST(ShapePath, RejectsNonFinitePointsAndOffsets) {
@@ -335,17 +431,7 @@ TEST(ShapePath, RejectsNonFinitePointsAndOffsets) {
   corners[1].x = nan;
   EXPECT_TRUE(delta_drawing::rectanglePath(corners, 20.0, home).empty());
   EXPECT_TRUE(delta_drawing::trianglePath(corners, 20.0, home).empty());
-  EXPECT_TRUE(
-      delta_drawing::circlePath(Point(nan, 0.0, -453.0), 25.0, 20.0, 24, home)
-          .empty());
-  EXPECT_TRUE(
-      delta_drawing::circlePath(Point(0.0, 0.0, -453.0), 25.0, nan, 24, home)
-          .empty());
-  EXPECT_TRUE(
-      delta_drawing::circlePath(Point(0.0, 0.0, -453.0), 25.0, -1.0, 24, home)
-          .empty());
-  EXPECT_TRUE(
-      delta_drawing::circlePath(Point(0.0, 0.0, -453.0), 25.0, 20.0,
-                                delta_drawing::kMaxShapeSegmentCount + 1, home)
-          .empty());
+  corners[1].x = -10.0;
+  EXPECT_TRUE(delta_drawing::rectanglePath(corners, nan, home).empty());
+  EXPECT_TRUE(delta_drawing::trianglePath(corners, -1.0, home).empty());
 }

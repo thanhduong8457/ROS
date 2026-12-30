@@ -3,7 +3,6 @@
 #include "common.h"
 
 #include <algorithm>
-#include <cmath>
 
 namespace delta_motion {
 
@@ -32,19 +31,6 @@ inline JogStep advanceJog(const Point &current_position_m,
       next_speed_mps,
       (next_speed_mps - current_speed_mps) / elapsed_s,
   };
-}
-
-inline bool isUnitAxisDirection(const Point &direction) {
-  if (!std::isfinite(direction.x) || !std::isfinite(direction.y) ||
-      !std::isfinite(direction.z)) {
-    return false;
-  }
-  return (std::abs(direction.x) == 1.0 && direction.y == 0.0 &&
-          direction.z == 0.0) ||
-         (direction.x == 0.0 && std::abs(direction.y) == 1.0 &&
-          direction.z == 0.0) ||
-         (direction.x == 0.0 && direction.y == 0.0 &&
-          std::abs(direction.z) == 1.0);
 }
 
 } // namespace delta_motion

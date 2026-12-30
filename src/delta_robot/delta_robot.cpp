@@ -1,17 +1,16 @@
 #include "delta_robot.h"
 
+#include "command_validation.hpp"
+
 #include <algorithm>
 #include <cmath>
 
 namespace {
 
+using delta_robot_validation::isFinitePoint;
+
 constexpr double kSingularityTolerance = 1e-12;
 constexpr double kDiscriminantTolerance = 1e-12;
-
-bool isFinite(const Point &point) {
-  return std::isfinite(point.x) && std::isfinite(point.y) &&
-         std::isfinite(point.z);
-}
 
 bool isFinite(const Theta &theta) {
   return std::isfinite(theta.angle1) && std::isfinite(theta.angle2) &&
@@ -22,7 +21,7 @@ bool isFinite(const Theta &theta) {
 
 DeltaRobot::IkResult DeltaRobot::inverseChecked(const Point &point_m) const {
   IkResult result;
-  if (!isFinite(point_m)) {
+  if (!isFinitePoint(point_m)) {
     result.error = "IK point coordinates must be finite";
     return result;
   }
@@ -58,7 +57,7 @@ DeltaRobot::IkResult DeltaRobot::inverseChecked(const Point &point_m) const {
 
 bool DeltaRobot::angleYz(Point point_m, double &theta_deg) {
   theta_deg = 0.0;
-  if (!isFinite(point_m) || std::abs(point_m.z) < kSingularityTolerance) {
+  if (!isFinitePoint(point_m) || std::abs(point_m.z) < kSingularityTolerance) {
     return false;
   }
 
@@ -94,7 +93,7 @@ bool DeltaRobot::angleYz(Point point_m, double &theta_deg) {
 bool DeltaRobot::createJointStatePositions(
     const Point &point_m, const Theta &theta_deg,
     JointPositions &positions_rad_m) const {
-  if (!isFinite(point_m) || !isFinite(theta_deg)) {
+  if (!isFinitePoint(point_m) || !isFinite(theta_deg)) {
     return false;
   }
 
